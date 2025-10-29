@@ -1,0 +1,225 @@
+variables:
+  REGISTRY_URL: [aws-account-ID].dkr.ecr.us-east-1.amazonaws.com
+  IMAGE: $REGISTRY_URL/[image-name]
+  AWS_DEFAULT_REGION: us-east-1
+  DOCKER_TLS_CERTDIR: ""
+  DOCKER_HOST: tcp://docker:2375
+
+
+stages:
+  - build
+  - push
+  - deploy
+  - rollback
+
+.assume-role:
+  before_script:
+    - aws configure set default.region us-east-1
+    - aws configure set aws_access_key_id $AWS_ACCESS_KEY_ID
+    - aws configure set aws_secret_access_key $AWS_SECRET_ACCESS_KEY
+
+####
+## Kubernetes
+###
+.kubernetes-deploy: &kubernetes-deploy
+  script:
+    # Review
+    - aws eks --region us-east-1 update-kubeconfig --role-arn arn:aws:iam::[aws-account-id]:role/$CLUSTER_NAME-kubectl-access --name $CLUSTER_NAME
+    - cd kubernetes/environments/$KUBERNETES_ENVIRONMENT
+    - find . -iname \*.yaml -type f -exec sh -c 'envsubst < $0 > $0.tmp && mv $0.tmp $0' {} \;
+    - kubectl apply -k .
+    - kubectl -n $KUBERNETES_NAMESPACE rollout status deployment payment-app
+
+build image:
+  stage: build
+  services:
+   - name: docker:dind
+     alias: docker
+     command: ["--host=tcp://0.0.0.0:2375", "--tls=false"]  
+  image: enrise/kube-toolbox:amazon
+  variables:
+    AWS_ACCESS_KEY_ID: $DEV_AWS_ACCESS_KEY_ID
+    AWS_SECRET_ACCESS_KEY: $DEV_AWS_SECRET_ACCESS_KEY
+  before_script:
+    - aws ecr get-login-password | docker login --username AWS --password-stdin $REGISTRY_URL
+  script:
+    - docker build . -t $CI_COMMIT_SHORT_SHA
+    - docker tag $CI_COMMIT_SHORT_SHA $IMAGE:$CI_COMMIT_SHORT_SHA
+    - docker push $IMAGE:$CI_COMMIT_SHORT_SHA
+  extends:
+    - .assume-role
+
+push image:
+  stage: push
+  services:
+   - name: docker:dind
+     alias: docker
+     command: ["--host=tcp://0.0.0.0:2375", "--tls=false"]  
+  image: enrise/kube-toolbox:amazon
+  variables:
+    BASE_VERSION: 1.0.
+    RELEASE_IMAGE_TAG: $BASE_VERSION$CI_PIPELINE_ID
+    AWS_ACCESS_KEY_ID: $PROD_AWS_ACCESS_KEY_ID
+    AWS_SECRET_ACCESS_KEY: $PROD_AWS_SECRET_ACCESS_KEY
+  script:
+    - aws ecr get-login-password | docker login --username AWS --password-stdin $REGISTRY_URL
+    - docker pull $IMAGE:$CI_COMMIT_SHORT_SHA
+    - docker tag $IMAGE:$CI_COMMIT_SHORT_SHA $IMAGE:$RELEASE_IMAGE_TAG
+    - docker tag $IMAGE:$CI_COMMIT_SHORT_SHA $IMAGE:latest
+    - docker push $IMAGE:latest
+    - docker push $IMAGE:$RELEASE_IMAGE_TAG
+  only:
+    - master
+  extends:
+    - .assume-role
+
+deploy review:
+  stage: deploy
+  services:
+   - name: docker:dind
+     alias: docker
+     command: ["--host=tcp://0.0.0.0:2375", "--tls=false"]  
+  image: enrise/kube-toolbox:amazon
+  variables:
+    ENVIRONMENT_DOMAIN: $CI_ENVIRONMENT_SLUG.payment.testtss.com
+    IMAGE_TAG: $CI_COMMIT_SHORT_SHA
+    CLUSTER_NAME: eks-dev
+    KUBERNETES_NAMESPACE: image-$CI_COMMIT_REF_SLUG
+    KUBERNETES_ENVIRONMENT: review
+    AWS_ACCESS_KEY_ID: $DEV_AWS_ACCESS_KEY_ID
+    AWS_SECRET_ACCESS_KEY: $DEV_AWS_SECRET_ACCESS_KEY
+  environment:
+    name: review/$CI_COMMIT_REF_NAME
+    url: https://$CI_ENVIRONMENT_SLUG.com
+    on_stop: stop review
+  when: manual  
+  only:
+    - branches
+  except:
+    - master
+  extends:
+    - .assume-role
+    - .kubernetes-deploy
+
+stop review:
+  image: enrise/kube-toolbox:amazon
+  stage: deploy
+  variables:
+    GIT_STRATEGY: none
+    CLUSTER_NAME: eks-dev
+    KUBERNETES_NAMESPACE: payment-$CI_COMMIT_REF_SLUG
+    AWS_ACCESS_KEY_ID: $DEV_AWS_ACCESS_KEY_ID
+    AWS_SECRET_ACCESS_KEY: $DEV_AWS_SECRET_ACCESS_KEY
+  when: manual
+  environment:
+    name: review/$CI_COMMIT_REF_NAME
+    action: stop
+  except:
+    - master
+  script:
+    - aws eks --region us-east-1 update-kubeconfig --role-arn arn:aws:iam::[aws-account-id]:role/eks-dev-kubectl-access --name eks-dev
+    - kubectl delete namespace $KUBERNETES_NAMESPACE
+  extends:
+    - .assume-role
+
+deploy acceptance:
+  stage: deploy
+  image: enrise/kube-toolbox:amazon
+  services:
+   - name: docker:dind
+     alias: docker
+     command: ["--host=tcp://0.0.0.0:2375", "--tls=false"]  
+  variables:
+    ENVIRONMENT_DOMAIN: [your-domain].com
+    BASE_VERSION: 1.0.
+    # Same as RELEASE_IMAGE_TAG, but GitLab doesn't support endless variables in variables
+    IMAGE_TAG: $BASE_VERSION$CI_PIPELINE_ID
+    CLUSTER_NAME: eks-dev
+    KUBERNETES_NAMESPACE: test-namespace
+    KUBERNETES_ENVIRONMENT: review
+    AWS_ACCESS_KEY_ID: $DEV_AWS_ACCESS_KEY_ID
+    AWS_SECRET_ACCESS_KEY: $DEV_AWS_SECRET_ACCESS_KEY
+  environment:
+    name: uat
+    url: https://your-domain.com
+  when: manual
+  only:
+    - master
+  extends:
+    - .assume-role
+    - .kubernetes-deploy
+
+deploy production:
+  stage: deploy
+  image: enrise/kube-toolbox:amazon
+  services:
+   - name: docker:dind
+     alias: docker
+     command: ["--host=tcp://0.0.0.0:2375", "--tls=false"]  
+  variables:
+    BASE_VERSION: 1.0.
+    KUBERNETES_ENVIRONMENT: production
+    KUBERNETES_NAMESPACE: payment-production
+    MONITORING_DOMAIN: monitoring.domain.com
+    # Same as RELEASE_IMAGE_TAG, but GitLab doesn't support endless variables in variables
+    IMAGE_TAG: $BASE_VERSION$CI_PIPELINE_ID
+    CLUSTER_NAME: eks-production
+    AWS_ACCESS_KEY_ID: $PROD_AWS_ACCESS_KEY_ID
+    AWS_SECRET_ACCESS_KEY: $PROD_AWS_SECRET_ACCESS_KEY
+  environment:
+    name: production
+    url: https://your-domain.com
+  when: manual
+  only:
+    - master
+  extends:
+    - .assume-role
+    - .kubernetes-deploy
+
+deploy production failover:
+  stage: deploy
+  image: enrise/kube-toolbox:amazon
+  services:
+   - name: docker:dind
+     alias: docker
+     command: ["--host=tcp://0.0.0.0:2375", "--tls=false"]
+  variables:
+    BASE_VERSION: 1.0.
+    KUBERNETES_ENVIRONMENT: production
+    KUBERNETES_NAMESPACE: your-production-namespace
+    MONITORING_DOMAIN: monitoring.your-domain.com
+    # Same as RELEASE_IMAGE_TAG, but GitLab doesn't support endless variables in variables
+    IMAGE_TAG: $BASE_VERSION$CI_PIPELINE_ID
+    CLUSTER_NAME: eks-prod-secondary
+    AWS_ACCESS_KEY_ID: $PROD_AWS_ACCESS_KEY_ID
+    AWS_SECRET_ACCESS_KEY: $PROD_AWS_SECRET_ACCESS_KEY
+  environment:
+    name: production
+    url: https://your-domain.com
+  when: manual
+  only:
+    - master
+  extends:
+    - .assume-role
+    - .kubernetes-deploy
+
+rollback production deploy:
+  stage: rollback
+  services:
+   - name: docker:dind
+     alias: docker
+     command: ["--host=tcp://0.0.0.0:2375", "--tls=false"]  
+  image: enrise/kube-toolbox:amazon
+  variables:
+    KUBERNETES_NAMESPACE: your-production-namespace
+    CLUSTER_NAME: eks-production
+    AWS_ACCESS_KEY_ID: $PROD_AWS_ACCESS_KEY_ID
+    AWS_SECRET_ACCESS_KEY: $PROD_AWS_SECRET_ACCESS_KEY
+  only:
+    - master
+  when: manual
+  script:
+    - aws eks --region us-east-1 update-kubeconfig --role-arn arn:aws:iam::[aws-account-id]:role/$CLUSTER_NAME-kubectl-access --name $CLUSTER_NAME
+    - kubectl rollout undo deployment.v1.apps/payment -n $KUBERNETES_NAMESPACE
+  extends:
+    - .assume-role
